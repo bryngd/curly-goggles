@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scooter dashcam</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#fff;color:#000;font:17px/1.4 "Avenir Next",Helvetica,sans-serif;padding:16px;max-width:480px;margin:auto}
+h1,h2{margin-bottom:16px;font-size:24px}
+h2{font-size:20px;margin-top:32px}
+button,input,a.btn{display:block;width:100%;padding:16px;margin-bottom:16px;border:2px solid #000;border-radius:4px;background:#fff;color:#000;font:bold 18px "Avenir Next",Helvetica,sans-serif;text-align:center;text-decoration:none}
+button.go{background:#ffd100}
+button.stop{background:#b00020;color:#fff;border-color:#b00020}
+button:disabled{border-style:dashed;color:#555;background:#eee}
+video{width:100%;background:#000;margin-bottom:16px}
+#status{font-weight:bold;border-left:8px solid #000;padding-left:16px;margin-bottom:16px}
+#status.rec{border-color:#b00020;color:#b00020}
+#qr img{display:block;margin:0 auto 16px;max-width:240px;width:100%}
+p{margin-bottom:16px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Scooter dashcam</h1>
+<p id="status">Choose what this device does.</p>
+
+<div id="home">
+  <button class="go" id="beCam">Arm this phone as the camera</button>
+  <input id="codeIn" placeholder="Camera’s pairing code" autocapitalize="off" autocorrect="off">
+  <button id="beRemote">Control a camera</button>
+</div>
+
+<div id="cam" hidden>
+  <video id="preview" muted playsinline autoplay></video>
+  <button class="go" id="rec">Start recording</button>
+  <button id="keep">Keep this footage</button>
+  <p>Keep this page open and the phone unlocked.</p>
+  <h2>Pair a remote</h2>
+  <div id="qr"></div>
+  <p id="code"></p>
+  <h2>Saved clips</h2>
+  <video id="player" controls playsinline hidden></video>
+  <button id="save" hidden>Save or share this clip</button>
+  <div id="clips"></div>
+</div>
+
+<div id="remote" hidden>
+  <button class="go" id="rStart" disabled>Start recording</button>
+  <button id="rStop" disabled>Stop recording</button>
+  <button id="rKeep" disabled>Keep this footage</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const SEGMENT = 60000, MAX_LOOP = 15, PREFIX = 'sdc-';
+let db, stream, recorder, timer, wanted = false, keepNow = false, keepNext = false, lastId, conns = [], current;
+
+function say(text, rec) { $('status').textContent = text; $('status').className = rec ? 'rec' : ''; }
+
+// Storage
+function openDb() {
+  return new Promise((ok, no) => {
+    const r = indexedDB.open('dashcam', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('clips', { keyPath: 'id' });
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+function tx(mode, fn) {
+  return new Promise((ok, no) => {
+    const t = db.transaction('clips', mode), r = fn(t.objectStore('clips'));
+    t.oncomplete = () => ok(r && r.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+}
+const all = () => tx('readonly', s => s.getAll());
+const put = c => tx('readwrite', s => s.put(c));
+const del = id => tx('readwrite', s => s.delete(id));
+
+async function store(clip) {
+  for (;;) {
+    try { await put(clip); break; }
+    catch (e) {
+      const old = (await all()).find(c => !c.keep);
+      if (!old) { wanted = false; stopSegment(); say('Storage full. Save and delete some clips.'); return; }
+      await del(old.id);
+    }
+  }
+  const loop = (await all()).filter(c => !c.keep);
+  for (const c of loop.slice(0, Math.max(0, loop.length - MAX_LOOP))) await del(c.id);
+  render();
+}
+
+// Recording: each segment is a separate, playable file
+function startSegment() {
+  const parts = [], id = Date.now();
+  const type = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : 'video/webm';
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 2500000 });
+  recorder.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+  recorder.onstop = async () => {
+    clearTimeout(timer);
+    const keep = keepNow;
+    keepNow = keepNext; keepNext = false; lastId = id;
+    if (wanted) startSegment();
+    if (parts.length) {
+      const data = await new Response(new Blob(parts)).arrayBuffer();
+      await store({ id, type, data, keep });
+    }
+    report();
+  };
+  recorder.start();
+  timer = setTimeout(stopSegment, SEGMENT);
+  report();
+}
+function stopSegment() { clearTimeout(timer); if (recorder && recorder.state !== 'inactive') recorder.stop(); }
+
+function setRecording(on) {
+  if (on && (!stream || stream.getVideoTracks()[0].readyState !== 'live')) return say('Camera stopped. Reload and arm the phone again.');
+  if (on === wanted) return report();
+  wanted = on;
+  on ? startSegment() : stopSegment();
+  report();
+}
+
+// Protects this segment, the one before it and the one after it
+async function keepFootage() {
+  if (wanted) { keepNow = keepNext = true; }
+  const clips = await all();
+  const prev = clips.find(c => c.id === lastId) || clips[clips.length - 1];
+  if (prev) { prev.keep = true; await put(prev); render(); }
+  conns.forEach(c => c.send({ note: 'Footage kept.' }));
+  say('Footage kept.', wanted);
+}
+
+function report() {
+  const text = wanted ? 'Recording' : 'Armed, not recording';
+  $('rec').textContent = wanted ? 'Stop recording' : 'Start recording';
+  $('rec').className = wanted ? 'stop' : 'go';
+  say(text, wanted);
+  conns.forEach(c => c.send({ state: text, rec: wanted }));
+}
+
+async function render() {
+  const clips = (await all()).reverse();
+  $('clips').textContent = clips.length ? '' : 'No clips yet. Start recording to make one.';
+  clips.forEach(c => {
+    const name = new Date(c.id).toLocaleString() + (c.keep ? ' (kept)' : '');
+    const open = document.createElement('button');
+    open.textContent = name;
+    open.onclick = () => {
+      current = c;
+      $('player').src = URL.createObjectURL(new Blob([c.data], { type: c.type }));
+      $('player').hidden = $('save').hidden = false;
+      $('player').scrollIntoView();
+    };
+    $('clips').appendChild(open);
+  });
+}
+
+$('save').onclick = () => {
+  const name = 'ride-' + current.id + (current.type === 'video/mp4' ? '.mp4' : '.webm');
+  const file = new File([current.data], name, { type: current.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) navigator.share({ files: [file] }).catch(() => {});
+  else { const a = document.createElement('a'); a.href = $('player').src; a.download = name; a.click(); }
+};
+
+// Camera side
+$('beCam').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } });
+    db = await openDb();
+  } catch (e) { return say('Could not start: ' + e.message + '. Check camera access and use HTTPS.'); }
+  $('home').hidden = true; $('cam').hidden = false;
+  $('preview').srcObject = stream;
+  stream.getVideoTracks()[0].onended = () => { wanted = false; stopSegment(); say('Camera stopped. Reload and arm the phone again.'); };
+
+  let code = localStorage.getItem('code');
+  if (!code) {
+    code = Array.from(crypto.getRandomValues(new Uint8Array(12)), n => 'abcdefghjkmnpqrstuvwxyz23456789'[n % 31]).join('');
+    localStorage.setItem('code', code);
+  }
+  $('code').textContent = 'Pairing code: ' + code;
+  const qr = qrcode(0, 'M');
+  qr.addData(location.href.split('#')[0] + '#' + code); qr.make();
+  $('qr').innerHTML = qr.createImgTag(6, 12);
+
+  const peer = new Peer(PREFIX + code);
+  peer.on('connection', c => {
+    c.on('open', () => { conns.push(c); report(); });
+    c.on('data', m => { if (m === 'status') c.send({ state: wanted ? 'Recording' : 'Armed, not recording', rec: wanted }); if (m === 'start') setRecording(true); if (m === 'stop') setRecording(false); if (m === 'keep') keepFootage(); });
+    c.on('close', () => { conns = conns.filter(x => x !== c); });
+  });
+  peer.on('disconnected', () => setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 3000));
+  peer.on('error', e => say('Remote link problem (' + e.type + '). Recording still works here.', wanted));
+  render(); report();
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && wanted) setRecording(false);
+});
+$('rec').onclick = () => setRecording(!wanted);
+$('keep').onclick = keepFootage;
+
+// Remote side
+function control(code) {
+  if (!code) return say('Enter the pairing code shown on the camera.');
+  $('home').hidden = true; $('remote').hidden = false;
+  const buttons = ['rStart', 'rStop', 'rKeep'].map($);
+  const enable = on => buttons.forEach(b => b.disabled = !on);
+  let conn, heard = Date.now();
+  const peer = new Peer();
+  const connect = () => {
+    if (peer.destroyed) return;
+    if (peer.disconnected) return peer.reconnect();
+    say('Connecting to camera…');
+    if (conn) conn.close();
+    conn = peer.connect(PREFIX + code, { reliable: true });
+    heard = Date.now();
+    conn.on('data', m => { heard = Date.now(); if (m.state) { enable(true); say(m.state, m.rec); } if (m.note) say(m.note); });
+  };
+  peer.on('open', connect);
+  peer.on('error', e => say('Cannot reach the camera (' + e.type + '). Retrying.'));
+  setInterval(() => {
+    if (Date.now() - heard > 10000) { enable(false); connect(); }
+    else if (conn && conn.open) conn.send('status');
+  }, 2000);
+  $('rStart').onclick = () => conn.send('start');
+  $('rStop').onclick = () => conn.send('stop');
+  $('rKeep').onclick = () => conn.send('keep');
+}
+$('beRemote').onclick = () => control($('codeIn').value.trim().toLowerCase());
+if (location.hash.length > 1) control(location.hash.slice(1));
+</script>
+</body>
+</html>
